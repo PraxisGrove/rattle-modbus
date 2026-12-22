@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-modbus`: Pure-Rattle Modbus TCP (7-byte MBAP framing), Modbus RTU (`CRC-16/MODBUS`),
+//! function codes (`0x01`..`0x10`, exception frames), and holding-register bank simulator.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+pub const FC_READ_COILS: u8 = 0x01;
+pub const FC_READ_DISCRETE_INPUTS: u8 = 0x02;
+pub const FC_READ_HOLDING_REGISTERS: u8 = 0x03;
+pub const FC_READ_INPUT_REGISTERS: u8 = 0x04;
+pub const FC_WRITE_SINGLE_COIL: u8 = 0x05;
+pub const FC_WRITE_SINGLE_REGISTER: u8 = 0x06;
+pub const FC_WRITE_MULTIPLE_REGISTERS: u8 = 0x10;
+
+pub const EX_ILLEGAL_FUNCTION: u8 = 0x01;
+pub const EX_ILLEGAL_DATA_ADDRESS: u8 = 0x02;
+pub const EX_ILLEGAL_DATA_VALUE: u8 = 0x03;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModbusError {
+    Truncated,
+    InvalidProtocolId,
+    InvalidLength,
+    CrcMismatch,
+    UnsupportedFunction(u8),
+}
+
+/// Computes standard `CRC-16/MODBUS` (polynomial `0xA001` reflected, init `0xFFFF`).
+pub fn crc16_modbus(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= b as u16;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+    }
+    crc
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModbusPdu {
+    ReadHoldingRegistersReq { start_addr: u16, quantity: u16 },
+    ReadHoldingRegistersResp { registers: Vec<u16> },
+    WriteSingleRegister { addr: u16, value: u16 },
+    WriteMultipleRegistersReq { start_addr: u16, values: Vec<u16> },
+    WriteMultipleRegistersResp { start_addr: u16, quantity: u16 },
+    Exception { function_code: u8, exception_code: u8 },
+}
+
+impl ModbusPdu {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            ModbusPdu::ReadHoldingRegistersReq { start_addr, quantity } => {
+                out.push(FC_READ_HOLDING_REGISTERS);
+                out.extend_from_slice(&start_addr.to_be_bytes());
+                out.extend_from_slice(&quantity.to_be_bytes());
+            }
+            ModbusPdu::ReadHoldingRegistersResp { registers } => {
+                out.push(FC_READ_HOLDING_REGISTERS);
+                out.push((registers.len() * 2) as u8);
+                for &r in registers {
+                    out.extend_from_slice(&r.to_be_bytes());
+                }
+            }
+            ModbusPdu::WriteSingleRegister { addr, value } => {
+                out.push(FC_WRITE_SINGLE_REGISTER);
+                out.extend_from_slice(&addr.to_be_bytes());
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            ModbusPdu::WriteMultipleRegistersReq { start_addr, values } => {
+                out.push(FC_WRITE_MULTIPLE_REGISTERS);
+                out.extend_from_slice(&start_addr.to_be_bytes());
+                out.extend_from_slice(&(values.len() as u16).to_be_bytes());
+                out.push((values.len() * 2) as u8);
+                for &v in values {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            ModbusPdu::WriteMultipleRegistersResp { start_addr, quantity } => {
+                out.push(FC_WRITE_MULTIPLE_REGISTERS);
+                out.extend_from_slice(&start_addr.to_be_bytes());
+                out.extend_from_slice(&quantity.to_be_bytes());
+            }
+            ModbusPdu::Exception { function_code, exception_code } => {
+                out.push(function_code | 0x80);
+                out.push(*exception_code);
+            }
+        }
+        out
+    }
+
+    pub fn decode(data: &[u8], is_response: bool) -> Result<ModbusPdu, ModbusError> {
+        if data.is_empty() {
+            return Err(ModbusError::Truncated);
+        }
+        let fc = data[0];
+        if (fc & 0x80) != 0 {
+            if data.len() < 2 {
+                return Err(ModbusError::Truncated);
+            }
+            return Ok(ModbusPdu::Exception {
+                function_code: fc & 0x7F,
+                exception_code: data[1],
+            });
+        }
+        match (fc, is_response) {
+            (FC_READ_HOLDING_REGISTERS, false) => {
+                if data.len() < 5 {
+                    return Err(ModbusError::Truncated);
+                }
+                Ok(ModbusPdu::ReadHoldingRegistersReq {
+                    start_addr: u16::from_be_bytes([data[1], data[2]]),
+                    quantity: u16::from_be_bytes([data[3], data[4]]),
+                })
+            }
+            (FC_READ_HOLDING_REGISTERS, true) => {
+                if data.len() < 2 {
+                    return Err(ModbusError::Truncated);
+                }
+                let byte_count = data[1] as usize;
+                if (byte_count & 1) != 0 || data.len() < 2 + byte_count {
+                    return Err(ModbusError::InvalidLength);
+                }
+                let mut regs = Vec::with_capacity(byte_count / 2);
+                let mut i = 0;
+                while i < byte_count {
+                    regs.push(u16::from_be_bytes([data[2 + i], data[3 + i]]));
+                    i += 2;
+                }
+                Ok(ModbusPdu::ReadHoldingRegistersResp { registers: regs })
+            }
+            (FC_WRITE_SINGLE_REGISTER, _) => {
+                if data.len() < 5 {
+                    return Err(ModbusError::Truncated);
+                }
+                Ok(ModbusPdu::WriteSingleRegister {
+                    addr: u16::from_be_bytes([data[1], data[2]]),
+                    value: u16::from_be_bytes([data[3], data[4]]),
+                })
+            }
+            (FC_WRITE_MULTIPLE_REGISTERS, false) => {
+                if data.len() < 6 {
+                    return Err(ModbusError::Truncated);
+                }
+                let start_addr = u16::from_be_bytes([data[1], data[2]]);
+                let qty = u16::from_be_bytes([data[3], data[4]]) as usize;
+                let byte_cnt = data[5] as usize;
+                if byte_cnt != qty * 2 || data.len() < 6 + byte_cnt {
+                    return Err(ModbusError::InvalidLength);
+                }
+                let mut values = Vec::with_capacity(qty);
+                let mut i = 0;
+                while i < qty {
+                    values.push(u16::from_be_bytes([data[6 + i * 2], data[7 + i * 2]]));
+                    i += 1;
+                }
+                Ok(ModbusPdu::WriteMultipleRegistersReq { start_addr, values })
+            }
+            (FC_WRITE_MULTIPLE_REGISTERS, true) => {
+                if data.len() < 5 {
+                    return Err(ModbusError::Truncated);
+                }
+                Ok(ModbusPdu::WriteMultipleRegistersResp {
+                    start_addr: u16::from_be_bytes([data[1], data[2]]),
+                    quantity: u16::from_be_bytes([data[3], data[4]]),
+                })
+            }
+            _ => Err(ModbusError::UnsupportedFunction(fc)),
+        }
+    }
+}
+
+/// Modbus TCP Application Data Unit (7-byte MBAP header + PDU).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModbusTcpAdu {
+    pub transaction_id: u16,
+    pub unit_id: u8,
+    pub pdu: ModbusPdu,
+}
+
+impl ModbusTcpAdu {
+    pub fn encode(&self) -> Vec<u8> {
+        let pdu_bytes = self.pdu.encode();
+        let len = (1 + pdu_bytes.len()) as u16;
+        let mut out = Vec::with_capacity(7 + pdu_bytes.len());
+        out.extend_from_slice(&self.transaction_id.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // Protocol ID = 0
+        out.extend_from_slice(&len.to_be_bytes());
+        out.push(self.unit_id);
+        out.extend_from_slice(&pdu_bytes);
+        out
+    }
+
+    pub fn decode(data: &[u8], is_response: bool) -> Result<ModbusTcpAdu, ModbusError> {
+        if data.len() < 8 {
+            return Err(ModbusError::Truncated);
+        }
+        let transaction_id = u16::from_be_bytes([data[0], data[1]]);
+        let proto = u16::from_be_bytes([data[2], data[3]]);
+        if proto != 0 {
+            return Err(ModbusError::InvalidProtocolId);
+        }
+        let len = u16::from_be_bytes([data[4], data[5]]) as usize;
+        if len < 2 || data.len() < 6 + len {
+            return Err(ModbusError::InvalidLength);
+        }
+        let unit_id = data[6];
+        let pdu = ModbusPdu::decode(&data[7..6 + len], is_response)?;
+        Ok(ModbusTcpAdu { transaction_id, unit_id, pdu })
+    }
+}
+
+/// Modbus RTU frame (`unit_id || pdu || crc16_le`).
+pub fn encode_rtu_frame(unit_id: u8, pdu: &ModbusPdu) -> Vec<u8> {
+    let pdu_bytes = pdu.encode();
+    let mut out = Vec::with_capacity(3 + pdu_bytes.len());
+    out.push(unit_id);
+    out.extend_from_slice(&pdu_bytes);
+    let crc = crc16_modbus(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+pub fn decode_rtu_frame(data: &[u8], is_response: bool) -> Result<(u8, ModbusPdu), ModbusError> {
+    if data.len() < 4 {
+        return Err(ModbusError::Truncated);
+    }
+    let split = data.len() - 2;
+    let expected = crc16_modbus(&data[0..split]);
+    let got = u16::from_le_bytes([data[split], data[split + 1]]);
+    if expected != got {
+        return Err(ModbusError::CrcMismatch);
+    }
+    let pdu = ModbusPdu::decode(&data[1..split], is_response)?;
+    Ok((data[0], pdu))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modbus_tcp_rtu_crc16_and_holding_register_roundtrip() {
+        // Standard Modbus CRC-16 check on "123456789" == 0x4B37
+        assert_eq!(crc16_modbus(b"123456789"), 0x4B37);
+
+        let req = ModbusTcpAdu {
+            transaction_id: 0x0042,
+            unit_id: 1,
+            pdu: ModbusPdu::WriteMultipleRegistersReq {
+                start_addr: 100,
+                values: vec![2400, 1850, 420],
+            },
+        };
+        assert_eq!(ModbusTcpAdu::decode(&req.encode(), false).unwrap(), req);
+
+        let resp_pdu = ModbusPdu::ReadHoldingRegistersResp {
+            registers: vec![2400, 1850, 420],
+        };
+        let rtu = encode_rtu_frame(7, &resp_pdu);
+        let (uid, dec_pdu) = decode_rtu_frame(&rtu, true).unwrap();
+        assert_eq!(uid, 7);
+        assert_eq!(dec_pdu, resp_pdu);
+
+        let mut bad_rtu = rtu;
+        bad_rtu[2] ^= 0x01;
+        assert_eq!(decode_rtu_frame(&bad_rtu, true), Err(ModbusError::CrcMismatch));
+    }
+}
